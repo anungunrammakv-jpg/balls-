@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Шарики: арена</title>
+<meta name="description" content="Физическая симуляция со звуком на весь экран: маленькие шарики с гравитацией, массой и разной прыгучестью летают в неоновой арене. Вращающийся крюк-полукруг уходит под пол, загребает шарики и сплющивает их об пол, и каждый сплющенный делится на два. Режимы: крюк, невесомость, точка старта. Похоже на вирусные видео circle arena из TikTok.">
+<style>
+:root{--panel:#fff;--fg:#15181d;--line:#c9d0d9;box-sizing:border-box}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--panel:#12171d;--fg:#e8eef5;--line:#2a323d}}
+:root[data-theme="dark"]{--panel:#12171d;--fg:#e8eef5;--line:#2a323d}
+html,body{height:100%;margin:0;overflow:hidden;background:#23282f;font-family:system-ui,sans-serif}
+canvas{position:fixed;left:0;top:env(safe-area-inset-top,0px);width:100%;height:calc(100% - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px));display:block;touch-action:none}
+#count{position:fixed;top:calc(env(safe-area-inset-top,0px) + 34px);left:0;right:0;text-align:center;pointer-events:none;color:#e8eef5;opacity:.85;font:800 52px/1 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+#count.side{top:calc(env(safe-area-inset-top,0px) + 22px);left:22px;right:auto;font-size:26px}
+#gear{position:fixed;top:calc(env(safe-area-inset-top,0px) + 10px);right:10px;width:42px;height:42px;padding:0;font-size:20px;opacity:.7}
+#panel{position:fixed;top:calc(env(safe-area-inset-top,0px) + 60px);right:10px;display:none;flex-direction:column;gap:6px;padding:10px;background:var(--panel);border:1px solid var(--line);border-radius:16px}
+#panel.open{display:flex}
+#panel small{color:var(--fg);opacity:.6;max-width:180px}
+button{background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:999px;padding:9px 14px;font:inherit;font-size:14px}
+button.on{background:#5fd4ff;color:#03141c;border-color:#5fd4ff}
+button:focus-visible{outline:2px solid #5fd4ff;outline-offset:2px}
+</style>
+</head>
+<body>
+<canvas id="arena"></canvas>
+<div id="count">0</div>
+<button id="gear" aria-label="Настройки">⚙︎</button>
+<div id="panel">
+  <button data-mode="hook" class="on">Крюк</button>
+  <button data-mode="zero">Невесомость</button>
+  <button data-mode="origin">Точка старта</button>
+  <button id="sound">Звук: вкл</button>
+  <button id="reset">Заново</button>
+  <small>Звук включается после первого касания. Тап по полю добавляет шарик.</small>
+</div>
+<script>
+// ---------- поле ----------
+const cv = document.getElementById('arena'), ctx = cv.getContext('2d'), counter = document.getElementById('count');
+const AR = cv.clientHeight / cv.clientWidth || 1.6;
+const S = AR >= 1 ? 600 : Math.round(600 / AR), SH = AR >= 1 ? Math.round(600 * AR) : 600; // логический размер
+cv.width = S; cv.height = SH;
+// слой для линий пути в режиме «Точка старта»
+const trail = document.createElement('canvas'), tctx = trail.getContext('2d');
+trail.width = S; trail.height = SH;
+
+const W = 12, R = 4.5, D = 2 * R, T = 8, MAX = 700, TAU = Math.PI * 2, PI = Math.PI;
+const X0 = W + R, X1 = S - W - R, Y0 = W + R, Y1 = SH - W - R;
+// эллипс для режима «Точка старта»: шарик из одного фокуса через другой фокус всегда возвращается обратно
+const ECX = S / 2, ECY = SH / 2, EA = S / 2 - W, EB = SH / 2 - W, ORIGIN_V = 320;
+const FC = Math.sqrt(Math.abs((EB - R) ** 2 - (EA - R) ** 2));
+const FOCUS = EB >= EA ? { x: ECX, y: ECY + FC } : { x: ECX - FC, y: ECY };
+const V_MIN_G = 230, V_MIN = 280, V_MAX = 760, V_BOOST = 1600, FLOOR_KICK = 580, SPLIT_V = 1250, SPLIT_SIDE = 520, HOOK_KICK = 1.4;
+
+// крюк вращается вокруг шарнира на своём конце (x, y под полом), вогнутой стороной вперёд
+const MODES = {
+  hook:   { g: 380, coll: true,  start: 2, hooks: [{ x: S * .66, y: SH - W + 50, r: 125, w: -2.2 }] },
+  zero:   { g: 0,   coll: true,  start: 4, hooks: [{ x: S * .57, y: SH - W + 55, r: 135, w: -2 }] },
+  origin: { g: 0,   coll: false, start: 1, hooks: [], origin: FOCUS }
+};
+let cfg = MODES.hook, balls = [], time = 0;
+
+// ---------- звук ----------
+const NOTES = [0, 2, 4, 7, 9, 12, 14, 16, 19];
+let ac = null, soundOn = true, lastTick = 0, lastSplit = 0;
+function wake() { ac ??= new (window.AudioContext || window.webkitAudioContext)(); ac.resume(); }
+function play(note, vol, dur) {
+  const t = ac.currentTime, o = ac.createOscillator(), g = ac.createGain();
+  o.type = 'sine'; o.frequency.value = 523 * 2 ** (NOTES[note % NOTES.length] / 12);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(1e-4, t + dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t + dur);
+}
+function tick(b, vol) {
+  if (!ac || !soundOn || ac.currentTime - lastTick < .05) return;
+  lastTick = ac.currentTime; play(b.hue / 40 | 0, vol, .1);
+}
+
+// ---------- шарики ----------
+const ball = (x, y, vx, vy, hue = Math.random() * 360 | 0, cd = 0) =>
+  ({ x, y, vx, vy, hue, cd, col: `hsl(${hue},${70 + Math.random() * 28 | 0}%,${52 + Math.random() * 20 | 0}%)`,
+     e: .96 + Math.random() * .2, m: .6 + Math.random() * .9, split: null, away: false });
+
+function reset() {
+  balls = []; time = 0; tctx.clearRect(0, 0, S, SH);
+  for (let i = 0; i < cfg.start; i++) {
+    if (cfg.origin) { const a = Math.random() * TAU; balls.push(ball(cfg.origin.x, cfg.origin.y, Math.cos(a) * ORIGIN_V, Math.sin(a) * ORIGIN_V, 190)); }
+    else balls.push(ball(120 + i * 110, 140, (Math.random() - .5) * 300, 0, [330, 160, 50, 250][i]));
+  }
+}
+
+// ---------- геометрия крюка ----------
+function hookGeom(h) {
+  const th = h.w * time;
+  return { cx: h.x + Math.cos(th) * h.r, cy: h.y + Math.sin(th) * h.r, a0: h.w < 0 ? th : th - PI };
+}
+const relAngle = (dx, dy, a0) => ((Math.atan2(dy, dx) - a0) % TAU + TAU) % TAU;
+
+// насколько шарик вошёл в тело крюка и куда его выталкивать
+function hookPen(b, h, g) {
+  const dx = b.x - g.cx, dy = b.y - g.cy, d = Math.hypot(dx, dy) || 1;
+  let best = null;
+  if (relAngle(dx, dy, g.a0) <= PI) {
+    const o = T + R - Math.abs(d - h.r), s = d > h.r ? 1 : -1;
+    if (o > 0) best = { o, nx: s * dx / d, ny: s * dy / d };
+  }
+  for (const a of [g.a0, g.a0 + PI]) {
+    const ex = b.x - g.cx - Math.cos(a) * h.r, ey = b.y - g.cy - Math.sin(a) * h.r, dd = Math.hypot(ex, ey) || 1, o = T + R - dd;
+    if (o > 0 && (!best || o > best.o)) best = { o, nx: ex / dd, ny: ey / dd };
+  }
+  return best;
+}
+const insideHook = (b, h, g) => Math.hypot(b.x - g.cx, b.y - g.cy) < h.r - T && relAngle(b.x - g.cx, b.y - g.cy, g.a0) <= PI;
+
+// ---------- физика ----------
+function walls(b) {
+  let n = null;
+  if (b.x < X0) { b.x = X0; if (b.vx < 0) b.vx *= -b.e; n = [1, 0]; }
+  if (b.x > X1) { b.x = X1; if (b.vx > 0) b.vx *= -b.e; n = [-1, 0]; }
+  if (b.y < Y0) { b.y = Y0; if (b.vy < 0) b.vy *= -b.e; n = [0, 1]; }
+  if (b.y > Y1) { b.y = Y1; if (b.vy > 0) { b.vy *= -b.e; if (cfg.g) b.vy = Math.min(b.vy, -FLOOR_KICK * b.e); } n = [0, -1]; }
+  return n;
+}
+
+function ellipseWall(b) {
+  const A = EA - R, B = EB - R, dx = b.x - ECX, dy = b.y - ECY, f = dx * dx / (A * A) + dy * dy / (B * B);
+  if (f <= 1) return null;
+  const s = 1 / Math.sqrt(f);
+  b.x = ECX + dx * s; b.y = ECY + dy * s;
+  let nx = -dx * s / (A * A), ny = -dy * s / (B * B); const l = Math.hypot(nx, ny); nx /= l; ny /= l;
+  const vn = b.vx * nx + b.vy * ny;
+  if (vn < 0) { b.vx -= 2 * vn * nx; b.vy -= 2 * vn * ny; } // идеально упруго, иначе свойство фокусов сломается
+  return [nx, ny];
+}
+
+function hitHook(b, h) {
+  const p = hookPen(b, h, hookGeom(h));
+  if (!p) return;
+  b.x += p.nx * p.o; b.y += p.ny * p.o;
+  const sx = -h.w * (b.y - h.y), sy = h.w * (b.x - h.x); // скорость поверхности крюка
+  const vn = (b.vx - sx) * p.nx + (b.vy - sy) * p.ny;
+  if (vn < 0) {
+    const k = (1 + b.e * HOOK_KICK) * vn;
+    b.vx -= k * p.nx; b.vy -= k * p.ny;
+    if (vn < -60) tick(b, .05);
+  }
+}
+
+function clampSpeed(b) {
+  const sp = Math.hypot(b.vx, b.vy), min = cfg.g ? V_MIN_G : V_MIN;
+  if (sp < 1) { const a = Math.random() * TAU; b.vx = Math.cos(a) * min; b.vy = Math.sin(a) * min; }
+  else if (sp < min) { const k = min / sp; b.vx *= k; b.vy *= k; }
+  else if (sp > V_MAX) { // после вылета из-под крюка скорость гаснет плавно, а не обрезается
+    const k = sp > V_BOOST ? V_BOOST / sp : Math.max(V_MAX / sp, b.cd > 0 ? 1 : .993); b.vx *= k; b.vy *= k;
+  }
+}
+
+// крюк прижал шарик к стене: сплющиваются все шарики у него внутри
+function crushBatch(b, n, h) {
+  const g = hookGeom(h);
+  b.split = n;
+  for (const o of balls) if (!o.split && o.cd <= 0 && insideHook(o, h, g)) o.split = n;
+}
+
+function splitAll() {
+  const next = [];
+  let room = MAX - balls.length, any = false;
+  for (const b of balls) {
+    if (!b.split) { next.push(b); continue; }
+    const [nx, ny] = b.split, tx = -ny, ty = nx;
+    b.split = null; any = true;
+    if (room-- <= 0) { b.cd = .5; b.vx = nx * 600; b.vy = ny * 600; next.push(b); continue; }
+    if (cfg.origin) {
+      for (let i = 0; i < 2; i++) { const a = Math.random() * TAU; next.push(ball(cfg.origin.x, cfg.origin.y, Math.cos(a) * ORIGIN_V, Math.sin(a) * ORIGIN_V, undefined, .2)); }
+      continue;
+    }
+    for (const s of [-1, 1])
+      next.push(ball(b.x + tx * s * R + nx * 2, b.y + ty * s * R + ny * 2,
+        nx * SPLIT_V + tx * s * SPLIT_SIDE, ny * SPLIT_V + ty * s * SPLIT_SIDE, Math.random() * 360 | 0, .5));
+  }
+  balls = next;
+  if (any && ac && soundOn && ac.currentTime - lastSplit > .04) { lastSplit = ac.currentTime; play(balls.length, .2, .45); }
+}
+
+function collide() {
+  const grid = new Map(), key = (x, y) => (x / D | 0) * 4096 + (y / D | 0);
+  balls.forEach((b, i) => { const k = key(b.x, b.y); (grid.get(k) || grid.set(k, []).get(k)).push(i); });
+  for (let i = 0; i < balls.length; i++) {
+    const a = balls[i], gx = a.x / D | 0, gy = a.y / D | 0;
+    for (let cx = gx - 1; cx <= gx + 1; cx++) for (let cy = gy - 1; cy <= gy + 1; cy++) {
+      const cell = grid.get(cx * 4096 + cy);
+      if (!cell) continue;
+      for (const j of cell) {
+        if (j <= i) continue;
+        const b = balls[j], dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
+        if (d >= D || d === 0) continue;
+        const nx = dx / d, ny = dy / d, o = (D - d) / 2;
+        a.x -= nx * o; a.y -= ny * o; b.x += nx * o; b.y += ny * o;
+        const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+        if (vn < 0) { // удар с учётом массы и прыгучести обоих
+          const J = -vn * (1 + (a.e + b.e) / 2) / (1 / a.m + 1 / b.m);
+          a.vx -= J / a.m * nx; a.vy -= J / a.m * ny; b.vx += J / b.m * nx; b.vy += J / b.m * ny;
+        }
+      }
+    }
+  }
+}
+
+function step(dt) {
+  time += dt;
+  for (const b of balls) {
+    if (b.split) continue;
+    b.vy += cfg.g * dt; b.x += b.vx * dt; b.y += b.vy * dt; b.cd -= dt;
+    for (const h of cfg.hooks) hitHook(b, h);
+    clampSpeed(b);
+    const n = cfg.origin ? ellipseWall(b) : walls(b);
+    if (n && Math.abs(b.vx * n[0] + b.vy * n[1]) > 120) tick(b, .035);
+    if (n && b.cd <= 0) for (const h of cfg.hooks) {
+      const p = hookPen(b, h, hookGeom(h));
+      if (p && p.o > 1.2) { crushBatch(b, n, h); break; }
+    }
+    const o = cfg.origin;
+    if (o && !b.split) {
+      const d = Math.hypot(b.x - o.x, b.y - o.y);
+      if (d > 80) b.away = true;
+      if (b.away && d < 10 && b.cd <= 0) { const a = Math.atan2(b.vy, b.vx); b.x = o.x; b.y = o.y; b.split = [Math.cos(a), Math.sin(a)]; }
+    }
+  }
+  splitAll();
+  if (cfg.coll) { collide(); for (const b of balls) walls(b); }
+}
+
+// ---------- отрисовка ----------
+function draw() {
+  ctx.fillStyle = '#23282f'; ctx.fillRect(0, 0, S, SH);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(W, W, S - 2 * W, SH - 2 * W); ctx.clip();
+  ctx.lineCap = 'round';
+  for (const h of cfg.hooks) {
+    const g = hookGeom(h);
+    ctx.strokeStyle = '#9ba5b0'; ctx.lineWidth = 2 * T;
+    ctx.beginPath(); ctx.arc(g.cx, g.cy, h.r, g.a0, g.a0 + PI); ctx.stroke();
+    ctx.strokeStyle = '#3d454f'; ctx.lineWidth = 2.5;
+    ctx.beginPath(); ctx.arc(g.cx, g.cy, h.r - 1, g.a0 + .05, g.a0 + PI - .05); ctx.stroke();
+  }
+  if (cfg.origin) {
+    tctx.lineWidth = 1; tctx.globalAlpha = .35;
+    for (const b of balls) {
+      if (b.lx !== undefined) { tctx.strokeStyle = b.col; tctx.beginPath(); tctx.moveTo(b.lx, b.ly); tctx.lineTo(b.x, b.y); tctx.stroke(); }
+      b.lx = b.x; b.ly = b.y;
+    }
+    ctx.drawImage(trail, 0, 0);
+    ctx.strokeStyle = '#5fd4ff'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cfg.origin.x, cfg.origin.y, 10, 0, TAU); ctx.stroke();
+    ctx.globalAlpha = .3; ctx.beginPath(); ctx.arc(2 * ECX - cfg.origin.x, 2 * ECY - cfg.origin.y, 4, 0, TAU); ctx.stroke(); ctx.globalAlpha = 1;
+  }
+  for (const b of balls) {
+    ctx.fillStyle = b.col;
+    ctx.beginPath(); ctx.arc(b.x, b.y, R, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+  ctx.save();
+  ctx.shadowColor = '#5fd4ff'; ctx.shadowBlur = 22; ctx.strokeStyle = '#e4f8ff'; ctx.lineWidth = 5;
+  if (cfg.origin) { ctx.beginPath(); ctx.ellipse(ECX, ECY, EA + 2, EB + 2, 0, 0, TAU); ctx.stroke(); }
+  else ctx.strokeRect(W / 2, W / 2, S - W, SH - W);
+  ctx.restore();
+  counter.textContent = balls.length;
+}
+
+let last = performance.now();
+function loop(t) {
+  const dt = Math.min(.033, (t - last) / 1000); last = t;
+  for (let i = 0; i < 4; i++) step(dt / 4);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ---------- управление ----------
+document.addEventListener('pointerdown', wake);
+document.getElementById('gear').onclick = () => document.getElementById('panel').classList.toggle('open');
+document.querySelectorAll('[data-mode]').forEach(btn => btn.onclick = () => {
+  cfg = MODES[btn.dataset.mode];
+  counter.classList.toggle('side', !!cfg.origin);
+  document.querySelectorAll('[data-mode]').forEach(z => z.classList.toggle('on', z === btn));
+  reset();
+});
+document.getElementById('reset').onclick = reset;
+document.getElementById('sound').onclick = e => { soundOn = !soundOn; e.target.textContent = 'Звук: ' + (soundOn ? 'вкл' : 'выкл'); };
+cv.addEventListener('pointerdown', e => {
+  const r = cv.getBoundingClientRect();
+  if (balls.length < MAX) balls.push(ball((e.clientX - r.left) / r.width * S, (e.clientY - r.top) / r.height * SH, 0, 0, undefined, .3));
+});
+
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
